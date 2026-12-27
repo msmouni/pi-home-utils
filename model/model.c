@@ -4,6 +4,20 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Escape '"' and '\' so that any SSID can be embedded in a JSON string.
+ * out must hold twice the size of the source array. */
+static void escape_string(const char *in, char *out, size_t size)
+{
+    size_t n = 0;
+
+    for (; *in && n + 2 < size; in++) {
+        if (*in == '"' || *in == '\\')
+            out[n++] = '\\';
+        out[n++] = *in;
+    }
+    out[n] = '\0';
+}
+
 /* Read a (possibly empty) JSON string body up to its closing quote, truncating it to size.
  * Returns the position after the closing quote, or NULL if the string is not terminated. */
 static const char *read_string(const char *p, char *out, size_t size)
@@ -11,6 +25,8 @@ static const char *read_string(const char *p, char *out, size_t size)
     size_t n = 0;
 
     while (*p && *p != '"') {
+        if (*p == '\\' && (p[1] == '"' || p[1] == '\\'))
+            p++;
         if (n + 1 < size)
             out[n++] = *p;
         p++;
@@ -22,6 +38,12 @@ static const char *read_string(const char *p, char *out, size_t size)
 
 int display_model_to_json(const display_model_t *m, char *buf, size_t size)
 {
+    char ssid[2 * DISPLAY_WIFI_SSID_LEN];
+    char ip[2 * DISPLAY_MAX_IP_LEN];
+
+    escape_string(m->wifi_ssid, ssid, sizeof(ssid));
+    escape_string(m->ip, ip, sizeof(ip));
+
     return snprintf(buf, size,
                     "{"
                     "\"version\":%d,"
@@ -41,8 +63,8 @@ int display_model_to_json(const display_model_t *m, char *buf, size_t size)
                     "\"htu21d_temp\":%.2f,"
                     "\"htu21d_hum\":%.2f"
                     "}",
-                    DISPLAY_MODEL_VERSION, (long)m->timestamp, m->wifi_connected, m->wifi_ssid,
-                    m->ip, m->cpu_temp, m->cpu_load, m->ram_total, m->ram_usage_pr, m->uptime,
+                    DISPLAY_MODEL_VERSION, (long)m->timestamp, m->wifi_connected, ssid, ip,
+                    m->cpu_temp, m->cpu_load, m->ram_total, m->ram_usage_pr, m->uptime,
                     m->has_bmp280, m->bmp280_temperature, m->bmp280_pressure, m->has_htu21d,
                     m->htu21d_temperature, m->htu21d_humidity);
 }
