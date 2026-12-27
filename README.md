@@ -1,7 +1,7 @@
 # Pi-Home Utils
 
-Pi-Home Utils provides common code shared by the Pi-Home embedded applications.
+C modules shared by the [Pi-Home](https://github.com/msmouni/pi-home-os) programs:
 
-It contains reusable utilities and the **common display model** used by [pi-home-display](https://github.com/msmouni/pi-home-display) and [pi-home-lafvin-ui](https://github.com/msmouni/pi-home-lafvin-ui).
-
-The goal is to keep common functionality and interfaces shared between Pi-Home components in one place.
+* `hub`: client of [pi-home-hub](https://github.com/msmouni/pi-home-hub), to get the state of the sensors and devices, and to control them. Requires `cjson` and `-lm`.
+* `i2c`: access to an I²C bus.
+* `cjson`: copy of [cJSON](https://github.com/DaveGamble/cJSON) 1.7.19 (MIT license).
