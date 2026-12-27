@@ -3,6 +3,7 @@
 #include "cJSON.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <poll.h>
 #include <stdio.h>
@@ -17,6 +18,11 @@
 #define READ_SIZE 4096
 #define MAX_LINE_SIZE (64 * 1024)
 
+typedef struct {
+    int req; /* 0 if not used */
+    char sensor_id[HUB_ID_SIZE];
+} history_request_t;
+
 struct hub_client {
     struct sockaddr_un addr;
     int fd;              /* -1 while disconnected */
@@ -27,6 +33,11 @@ struct hub_client {
     size_t size;
 
     hub_state_t state;
+
+    hub_history_cb_t history_cb;
+    void *history_user_data;
+    history_request_t history_requests[HUB_MAX_SENSORS]; /* waiting for an answer */
+    int last_req;
 };
 
 static int64_t monotonic_ms(void)
@@ -156,6 +167,57 @@ static bool handle_device_removed(hub_state_t *state, const cJSON *json)
     return true;
 }
 
+static void handle_result(hub_client_t *client, const cJSON *json)
+{
+    /* Only the history requests have a number */
+    double req = get_number(json, "req");
+    history_request_t *request = NULL;
+    for (size_t i = 0; i < HUB_MAX_SENSORS; i++) {
+        if (client->history_requests[i].req != 0 && client->history_requests[i].req == req)
+            request = &client->history_requests[i];
+    }
+    if (request)
+        request->req = 0;
+
+    if (!get_bool(json, "ok")) {
+        char error[128];
+        get_string(json, "error", error, sizeof(error));
+        fprintf(stderr, "Command refused by the hub: %s\n", error);
+        return;
+    }
+
+    if (!request || !client->history_cb)
+        return;
+
+    const cJSON *items = cJSON_GetObjectItemCaseSensitive(json, "readings");
+    size_t count = 0;
+    hub_reading_t *readings = calloc(cJSON_GetArraySize(items) + 1, sizeof(*readings));
+    if (!readings)
+        return;
+
+    const cJSON *item;
+    cJSON_ArrayForEach(item, items)
+    {
+        const cJSON *values = cJSON_GetObjectItemCaseSensitive(item, "values");
+        double ts = get_number(item, "ts");
+        if (isnan(ts))
+            continue;
+
+        readings[count++] = (hub_reading_t){
+            .ts = (int64_t)ts,
+            .temperature = get_number(values, "temperature"),
+            .humidity = get_number(values, "humidity"),
+            .pressure = get_number(values, "pressure"),
+        };
+    }
+
+    /* Copied, as the callback can make a new request */
+    char sensor_id[HUB_ID_SIZE];
+    memcpy(sensor_id, request->sensor_id, sizeof(sensor_id));
+    client->history_cb(sensor_id, readings, count, client->history_user_data);
+    free(readings);
+}
+
 /* Returns true if the state changed */
 static bool handle_line(hub_client_t *client, const char *line)
 {
@@ -179,10 +241,8 @@ static bool handle_line(hub_client_t *client, const char *line)
     } else if (strcmp(type, "ready") == 0) {
         state->ready = true;
         changed = true;
-    } else if (strcmp(type, "result") == 0 && !get_bool(json, "ok")) {
-        char error[128];
-        get_string(json, "error", error, sizeof(error));
-        fprintf(stderr, "Command refused by the hub: %s\n", error);
+    } else if (strcmp(type, "result") == 0) {
+        handle_result(client, json);
     }
 
     cJSON_Delete(json);
@@ -202,6 +262,7 @@ static bool hub_disconnect(hub_client_t *client)
     client->len = 0;
     client->retry_at_ms = monotonic_ms() + RECONNECT_DELAY_MS;
     memset(&client->state, 0, sizeof(client->state));
+    memset(client->history_requests, 0, sizeof(client->history_requests));
 
     if (was_ready)
         fprintf(stderr, "Connection to the hub lost\n");
@@ -342,16 +403,13 @@ bool hub_client_poll(hub_client_t *client, int timeout_ms)
 
 const hub_state_t *hub_client_state(const hub_client_t *client) { return &client->state; }
 
-int hub_client_set_device(hub_client_t *client, const char *id, bool on)
+/* Send a command, and free it */
+static int send_command(hub_client_t *client, cJSON *json)
 {
     int ret = -1;
-    cJSON *json = cJSON_CreateObject();
-
-    cJSON_AddStringToObject(json, "cmd", "set");
-    cJSON_AddStringToObject(json, "device", id);
-    cJSON_AddBoolToObject(json, "on", on);
-
     char *line = cJSON_PrintUnformatted(json);
+    cJSON_Delete(json);
+
     if (line) {
         /* The terminating NUL is replaced by the delimiter */
         size_t len = strlen(line);
@@ -364,7 +422,59 @@ int hub_client_set_device(hub_client_t *client, const char *id, bool on)
         }
         cJSON_free(line);
     }
-    cJSON_Delete(json);
 
     return ret;
+}
+
+int hub_client_set_device(hub_client_t *client, const char *id, bool on)
+{
+    cJSON *json = cJSON_CreateObject();
+
+    cJSON_AddStringToObject(json, "cmd", "set");
+    cJSON_AddStringToObject(json, "device", id);
+    cJSON_AddBoolToObject(json, "on", on);
+
+    return send_command(client, json);
+}
+
+void hub_client_set_history_cb(hub_client_t *client, hub_history_cb_t cb, void *user_data)
+{
+    client->history_cb = cb;
+    client->history_user_data = user_data;
+}
+
+int hub_client_request_history(hub_client_t *client, const char *sensor_id, int64_t since,
+                               int max_points)
+{
+    /* A new request replaces the previous one of the same sensor */
+    history_request_t *request = NULL;
+    for (size_t i = 0; i < HUB_MAX_SENSORS; i++) {
+        history_request_t *r = &client->history_requests[i];
+        if (r->req != 0 && strcmp(r->sensor_id, sensor_id) == 0) {
+            request = r;
+            break;
+        }
+        if (r->req == 0 && !request)
+            request = r;
+    }
+    if (!request)
+        return -1;
+
+    int req = client->last_req % INT_MAX + 1;
+    cJSON *json = cJSON_CreateObject();
+
+    cJSON_AddStringToObject(json, "cmd", "history");
+    cJSON_AddStringToObject(json, "sensor", sensor_id);
+    cJSON_AddNumberToObject(json, "since", (double)since);
+    cJSON_AddNumberToObject(json, "max_points", max_points);
+    cJSON_AddNumberToObject(json, "req", req);
+
+    if (send_command(client, json) != 0)
+        return -1;
+
+    client->last_req = req;
+    request->req = req;
+    snprintf(request->sensor_id, sizeof(request->sensor_id), "%s", sensor_id);
+
+    return 0;
 }
