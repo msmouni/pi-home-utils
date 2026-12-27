@@ -34,7 +34,9 @@ typedef struct {
     bool controllable;
     bool state_known;
     bool on;
-    float power; /* W */
+    float power;   /* W */
+    float voltage; /* V */
+    float current; /* A */
 } hub_device_t;
 
 typedef struct {

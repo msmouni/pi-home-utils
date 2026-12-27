@@ -134,6 +134,8 @@ static bool handle_device(hub_state_t *state, const cJSON *json)
     device->state_known = cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(json, "on"));
     device->on = get_bool(json, "on");
     device->power = get_number(values, "power");
+    device->voltage = get_number(values, "voltage");
+    device->current = get_number(values, "current");
 
     return true;
 }
